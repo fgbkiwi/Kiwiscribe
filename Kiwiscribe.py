@@ -32,7 +32,7 @@ except Exception:
     generate_word_document = None
     DOCX_GENERATOR_AVAILABLE = False
 
-APP_VERSION = "1.0.12"
+APP_VERSION = "1.0.13"
 
 TRANSCRIPTION_MODELS = {
     "AssemblyAI": [
