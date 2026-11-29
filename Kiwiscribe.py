@@ -40,12 +40,8 @@ except Exception:
     generate_word_document = None
     DOCX_GENERATOR_AVAILABLE = False
 
-<<<<<<< HEAD
-APP_VERSION = "1.0.15"
-=======
 APP_NAME = "Kiwiscribe"
-APP_VERSION = "1.0.12"
->>>>>>> fc6dcf88ae8aa17e733f478245621af93fda8578
+APP_VERSION = "1.0.15"
 
 TRANSCRIPTION_MODELS = {
     "AssemblyAI": [
@@ -1662,13 +1658,13 @@ class FileTableDialog(QDialog):
 # --- Classe de Sinais (WorkerSignals) ---
 # (Mantida como na versão anterior)
 class WorkerSignals(QObject):
-    message = pyqtSignal(str)
-    finished = pyqtSignal()
-    error = pyqtSignal(str)
+    message = pyqtSignal(str)  # pyright: ignore[reportCallIssue]
+    finished = pyqtSignal()  # pyright: ignore[reportCallIssue]
+    error = pyqtSignal(str)  # pyright: ignore[reportCallIssue]
 
 # --- Classe Principal da Janela (TranscriptionWindow) ---
 class TranscriptionWindow(QMainWindow):
-    remote_models_ready = pyqtSignal(str, str, object)  # purpose, provider, models
+    remote_models_ready = pyqtSignal(str, str, object)  # pyright: ignore[reportCallIssue]
 
     def __init__(self):
         super().__init__()
