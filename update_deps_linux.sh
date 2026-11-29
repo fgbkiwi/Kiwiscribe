@@ -5,6 +5,9 @@ echo "Running Kiwiscribe Safe Dependency Update (Linux)..."
 echo
 
 VENV_DIR=".venv_linux"
+if [[ ! -d "$VENV_DIR" && -d ".venv" ]]; then
+  VENV_DIR=".venv"
+fi
 ACTIVATE_SCRIPT="$VENV_DIR/bin/activate"
 
 if [[ ! -f "$ACTIVATE_SCRIPT" ]]; then
