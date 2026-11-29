@@ -41,7 +41,7 @@ except Exception:
     DOCX_GENERATOR_AVAILABLE = False
 
 APP_NAME = "Kiwiscribe"
-APP_VERSION = "1.0.15"
+APP_VERSION = "1.0.16"
 
 TRANSCRIPTION_MODELS = {
     "AssemblyAI": [
