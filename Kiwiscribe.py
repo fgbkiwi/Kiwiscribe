@@ -17,8 +17,9 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QLabel, QLineEdit, QPushButton, QCheckBox, QTextEdit,
                              QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView,
                              QDialog, QVBoxLayout as QVBoxLayoutDialog, QRadioButton,
-                             QMessageBox, QComboBox, QProgressDialog)
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
+                             QMessageBox, QComboBox, QProgressDialog, QButtonGroup,
+                             QDateEdit, QInputDialog)
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QDate
 from PyQt6.QtGui import QBrush, QColor, QPixmap, QIcon
 from kiwiscribe_splash import SPLASH_GIF_FILENAME, finish_splash_screen, show_splash_screen
 from kiwiscribe_updates import (
@@ -39,6 +40,23 @@ try:
 except Exception:
     generate_word_document = None
     DOCX_GENERATOR_AVAILABLE = False
+
+try:
+    from browser_session import InteractionBridge
+    from credential_store import clean_cpf, get_credentials_summary, load_credentials
+    from credentials_dialog import CredentialsDialog
+    from hearing_batch_runner import HearingBatchRunner
+    from hearing_selection_dialog import HearingSelectionDialog
+    AUTO_FETCH_AVAILABLE = True
+except Exception:
+    InteractionBridge = None
+    clean_cpf = None
+    get_credentials_summary = None
+    load_credentials = None
+    CredentialsDialog = None
+    HearingBatchRunner = None
+    HearingSelectionDialog = None
+    AUTO_FETCH_AVAILABLE = False
 
 APP_NAME = "Kiwiscribe"
 APP_VERSION = "1.0.17"
@@ -1662,9 +1680,31 @@ class WorkerSignals(QObject):
     finished = pyqtSignal()  # pyright: ignore[reportCallIssue]
     error = pyqtSignal(str)  # pyright: ignore[reportCallIssue]
 
+
+class _PrefixedMessageRelay:
+    def __init__(self, target_signal, prefix):
+        self._target_signal = target_signal
+        self._prefix = prefix
+
+    def emit(self, text):
+        if self._prefix:
+            self._target_signal.emit(f"{self._prefix}{text}")
+        else:
+            self._target_signal.emit(text)
+
+
+class _PrefixedWorkerSignals:
+    def __init__(self, base_signals, prefix):
+        self.message = _PrefixedMessageRelay(base_signals.message, prefix)
+        self.finished = base_signals.finished
+        self.error = base_signals.error
+
+
 # --- Classe Principal da Janela (TranscriptionWindow) ---
 class TranscriptionWindow(QMainWindow):
-    remote_models_ready = pyqtSignal(str, str, object)  # pyright: ignore[reportCallIssue]
+    remote_models_ready = pyqtSignal(str, str, object, bool)  # pyright: ignore[reportCallIssue]
+    interaction_requested = pyqtSignal(object)  # pyright: ignore[reportCallIssue]
+    batch_status_changed = pyqtSignal(str)  # pyright: ignore[reportCallIssue]
 
     def __init__(self):
         super().__init__()
@@ -1794,12 +1834,36 @@ class TranscriptionWindow(QMainWindow):
         controls_layout.addWidget(top_section_widget)
 
         # --- 2. Arquivos de Entrada ---
-        # (Layout mantido como antes)
         file_input_group = QWidget()
         file_input_layout = QVBoxLayout(file_input_group)
         file_input_layout.setContentsMargins(0, 5, 0, 5)
         file_input_label = QLabel("<b>2. Arquivos de Entrada:</b>")
         file_input_layout.addWidget(file_input_label)
+
+        input_mode_layout = QHBoxLayout()
+        input_mode_layout.setContentsMargins(0, 2, 0, 4)
+        self.input_mode_local_radio = QRadioButton("Arquivos locais")
+        self.input_mode_auto_radio = QRadioButton("Baixar automaticamente (Zoom + PJe por data)")
+        self.input_mode_local_radio.setChecked(True)
+        if not AUTO_FETCH_AVAILABLE:
+            self.input_mode_auto_radio.setToolTip("Módulos de automação (playwright/keyring/pyotp) indisponíveis.")
+        else:
+            self.input_mode_auto_radio.setToolTip(
+                "Baixa automaticamente as gravações de áudio do Zoom e as atas do PJe TRT10 para a data selecionada."
+            )
+        self.input_mode_group = QButtonGroup(self)
+        self.input_mode_group.addButton(self.input_mode_local_radio)
+        self.input_mode_group.addButton(self.input_mode_auto_radio)
+        input_mode_layout.addWidget(self.input_mode_local_radio)
+        input_mode_layout.addWidget(self.input_mode_auto_radio)
+        input_mode_layout.addStretch()
+        file_input_layout.addLayout(input_mode_layout)
+
+        self.local_files_container = QWidget()
+        local_files_layout = QVBoxLayout(self.local_files_container)
+        local_files_layout.setContentsMargins(0, 0, 0, 0)
+        local_files_layout.setSpacing(6)
+
         # Arquivo de áudio
         audio_group = QHBoxLayout()
         audio_label = QLabel("Áudio:")
@@ -1815,7 +1879,7 @@ class TranscriptionWindow(QMainWindow):
         audio_group_layout = QVBoxLayout(self.audio_group_container)
         audio_group_layout.setContentsMargins(0,0,0,0)
         audio_group_layout.addLayout(audio_group)
-        file_input_layout.addWidget(self.audio_group_container)
+        local_files_layout.addWidget(self.audio_group_container)
 
         # Arquivo de Transcrição (Apenas para modo "Apenas Pós-processar")
         transcription_group = QHBoxLayout()
@@ -1833,7 +1897,8 @@ class TranscriptionWindow(QMainWindow):
         transcription_group_layout = QVBoxLayout(self.transcription_group_container)
         transcription_group_layout.setContentsMargins(0,0,0,0)
         transcription_group_layout.addLayout(transcription_group)
-        file_input_layout.addWidget(self.transcription_group_container)
+        local_files_layout.addWidget(self.transcription_group_container)
+
         # Arquivo da ata
         ata_group = QHBoxLayout()
         ata_label = QLabel("Ata:")
@@ -1845,7 +1910,46 @@ class TranscriptionWindow(QMainWindow):
         ata_group.addWidget(ata_label)
         ata_group.addWidget(self.ata_input)
         ata_group.addWidget(ata_browse_btn)
-        file_input_layout.addLayout(ata_group)
+        local_files_layout.addLayout(ata_group)
+        file_input_layout.addWidget(self.local_files_container)
+
+        # Container para Download Automático (Zoom + PJe por data)
+        self.auto_fetch_container = QWidget()
+        auto_fetch_layout = QVBoxLayout(self.auto_fetch_container)
+        auto_fetch_layout.setContentsMargins(0, 0, 0, 0)
+        auto_fetch_layout.setSpacing(6)
+
+        auto_row1 = QHBoxLayout()
+        date_label = QLabel("Data das audiências:")
+        self.hearing_date_edit = QDateEdit(QDate.currentDate())
+        self.hearing_date_edit.setCalendarPopup(True)
+        self.hearing_date_edit.setDisplayFormat("dd/MM/yyyy")
+        self.hearing_date_edit.setToolTip("Data das audiências no Zoom para baixar áudios e atas do PJe.")
+        self.credentials_btn = QPushButton("🔐 Credenciais (Zoom / PJe)...")
+        self.credentials_btn.setToolTip("Configurar login do Zoom da vara, CPF/senha do PJe e chave 2FA (armazenamento seguro).")
+        self.credentials_btn.clicked.connect(self.open_credentials_dialog)
+        self.credentials_status_label = QLabel()
+        auto_row1.addWidget(date_label)
+        auto_row1.addWidget(self.hearing_date_edit)
+        auto_row1.addWidget(self.credentials_btn)
+        auto_row1.addWidget(self.credentials_status_label)
+        auto_row1.addStretch()
+        auto_fetch_layout.addLayout(auto_row1)
+
+        auto_row2 = QHBoxLayout()
+        batch_dir_label = QLabel("Pasta de destino:")
+        self.batch_output_dir_input = QLineEdit(get_download_dir())
+        self.batch_output_dir_input.setPlaceholderText("Pasta base onde áudios, atas e transcrições serão salvos")
+        batch_dir_browse_btn = QPushButton("Procurar...")
+        batch_dir_browse_btn.clicked.connect(self.browse_batch_output_dir)
+        auto_row2.addWidget(batch_dir_label)
+        auto_row2.addWidget(self.batch_output_dir_input)
+        auto_row2.addWidget(batch_dir_browse_btn)
+        auto_fetch_layout.addLayout(auto_row2)
+
+        self.auto_fetch_container.setVisible(False)
+        file_input_layout.addWidget(self.auto_fetch_container)
+
         controls_layout.addWidget(file_input_group)
 
         # --- Parâmetros Específicos (Nº Interlocutores) ---
@@ -2026,17 +2130,22 @@ class TranscriptionWindow(QMainWindow):
         main_layout.addWidget(controls_widget)
 
         # --- Botões de Ação ---
-        # (Layout mantido como antes)
         buttons_group = QHBoxLayout()
         buttons_group.addStretch() # Empurra para a direita
         self.transcribe_btn = QPushButton("🚀 Iniciar Processo")
         self.transcribe_btn.setStyleSheet("padding: 8px 15px; font-weight: bold; background-color: #4CAF50; color: white; border: none; border-radius: 4px;")
         self.transcribe_btn.setToolTip("Inicia a transcrição e o pós-processamento selecionados")
         self.transcribe_btn.clicked.connect(self.start_transcription)
+        self.cancel_batch_btn = QPushButton("⏹️ Parar Lote")
+        self.cancel_batch_btn.setStyleSheet("padding: 8px 15px; font-weight: bold; background-color: #e65100; color: white; border: none; border-radius: 4px;")
+        self.cancel_batch_btn.setToolTip("Solicita interrupção graciosa do lote após a etapa atual.")
+        self.cancel_batch_btn.clicked.connect(self.cancel_batch_run)
+        self.cancel_batch_btn.setVisible(False)
         close_btn = QPushButton("Encerrar")
         close_btn.setStyleSheet("padding: 8px 15px; background-color: #f44336; color: white; border: none; border-radius: 4px;")
         close_btn.clicked.connect(self.close_app)
         buttons_group.addWidget(self.transcribe_btn)
+        buttons_group.addWidget(self.cancel_batch_btn)
         buttons_group.addWidget(close_btn)
         main_layout.addLayout(buttons_group)
 
@@ -2054,20 +2163,29 @@ class TranscriptionWindow(QMainWindow):
         # Configurações adicionais
         self.transcription_thread = None
         self.running = False
+        self.batch_cancel_event = None
         self.current_log_file = None
         self.current_run_suffix = ""
         self.model_cache = {}
         self._last_transcription_provider = None
         self._last_post_provider = None
         self._startup_loading = False
+        self._loading_settings = False
+        self._saved_transcription_models = {}
+        self._saved_transcription_model_labels = {}
+        self._pending_post_model = None
         self.update_thread = None
         self.download_thread = None
         self.install_thread = None
         self.download_progress = None
         self._pending_installer = ""
         self.remote_models_ready.connect(self._apply_remote_models)
+        self.interaction_requested.connect(self._handle_interaction_request)
+        self.batch_status_changed.connect(self._on_batch_status_changed)
 
         # --- Conectar sinais aos slots --- MODIFICADO
+        self.input_mode_local_radio.toggled.connect(self._on_input_mode_toggled)
+        self.input_mode_auto_radio.toggled.connect(self._on_input_mode_toggled)
         self.service_assembly.toggled.connect(self._on_transcription_provider_toggled)
         self.service_openai.toggled.connect(self._on_transcription_provider_toggled)
         self.service_gemini.toggled.connect(self._on_transcription_provider_toggled)
@@ -2080,8 +2198,9 @@ class TranscriptionWindow(QMainWindow):
         self.use_gemini_radio.toggled.connect(self._on_post_provider_toggled)
         self.use_openrouter_radio.toggled.connect(self._on_post_provider_toggled)
         self.use_none_radio.toggled.connect(self._on_post_provider_toggled)
-        self.transcription_model_combo.currentIndexChanged.connect(self.update_ui_visibility)
-        self.post_model_combo.currentIndexChanged.connect(self.update_ui_visibility)
+        self.transcription_model_combo.currentIndexChanged.connect(self._on_transcription_model_changed)
+        self.transcription_model_combo.activated.connect(self._on_transcription_model_activated)
+        self.post_model_combo.currentIndexChanged.connect(self._on_post_model_changed)
         self.api_key_openai_transcription_input.editingFinished.connect(
             lambda: self._refresh_model_combos(fetch_remote=True, target='transcription') if self.service_openai.isChecked() else None
         )
@@ -2114,6 +2233,7 @@ class TranscriptionWindow(QMainWindow):
         self._startup_loading = True
         self.load_settings()
         self._startup_loading = False
+        self._refresh_credentials_status_label()
         self._refresh_model_combos()
         self._last_transcription_provider = self._current_transcription_service()
         self._last_post_provider = self._current_post_provider()
@@ -2389,7 +2509,74 @@ class TranscriptionWindow(QMainWindow):
             models, ASSEMBLYAI_STREAMING_ONLY_MODEL_IDS, ASSEMBLYAI_DEFAULT_MODEL
         )
 
+    def _is_valid_saved_transcription_model(self, provider, model_id):
+        if not isinstance(model_id, str):
+            return False
+        model = model_id.strip()
+        if not model:
+            return False
+        if provider in ("JustPostProcess", "JustGenerateDocx") or model == "local_txt":
+            return False
+        lowered = model.lower()
+        if provider == "Soniox":
+            if model in SONIOX_LEGACY_MODEL_IDS or lowered in SONIOX_LEGACY_MODEL_IDS:
+                return False
+            if lowered.startswith("stt-rt-") or lowered.startswith("tts"):
+                return False
+        elif provider == "AssemblyAI":
+            if lowered in ASSEMBLYAI_EXCLUDED_MODEL_IDS or "streaming" in lowered or not lowered.startswith("universal-"):
+                return False
+        return True
+
+    def _remember_current_transcription_model(self, save=False):
+        if not hasattr(self, "transcription_model_combo"):
+            return
+        provider = self._current_transcription_service()
+        model_id = self.transcription_model_combo.currentData()
+        label = self.transcription_model_combo.currentText().strip()
+        if not self._is_valid_saved_transcription_model(provider, model_id):
+            return
+        model_id = model_id.strip()
+        already_saved = (
+            self._saved_transcription_models.get(provider) == model_id
+            and (not label or self._saved_transcription_model_labels.get(provider) == label)
+        )
+        self._saved_transcription_models[provider] = model_id
+        if label:
+            self._saved_transcription_model_labels[provider] = label
+        if save and not already_saved:
+            self.save_settings()
+
+    def _on_transcription_model_changed(self, _index=None):
+        self.update_ui_visibility()
+        if not self._startup_loading and not self._loading_settings:
+            self._remember_current_transcription_model(save=True)
+
+    def _on_transcription_model_activated(self, _index=None):
+        if not self._startup_loading and not self._loading_settings:
+            self._remember_current_transcription_model(save=True)
+
+    def _on_post_model_changed(self, _index=None):
+        if not self._startup_loading and not self._loading_settings:
+            self._pending_post_model = None
+        self.update_ui_visibility()
+
+    def _transcription_options_with_saved(self, provider, models, from_remote=False):
+        options = list(models)
+        if from_remote:
+            return options
+        saved_model = self._saved_transcription_models.get(provider)
+        if not self._is_valid_saved_transcription_model(provider, saved_model):
+            return options
+        if any(value == saved_model for _label, value in options):
+            return options
+        saved_label = (self._saved_transcription_model_labels.get(provider) or "").strip() or saved_model
+        return [(saved_label, saved_model), *options]
+
     def _preferred_transcription_combo_value(self, provider, models):
+        saved = self._saved_transcription_models.get(provider)
+        if self._is_valid_saved_transcription_model(provider, saved) and any(value == saved for _label, value in models):
+            return saved
         if provider == "Soniox":
             return self._preferred_soniox_combo_value(models)
         if provider == "AssemblyAI":
@@ -2568,7 +2755,7 @@ class TranscriptionWindow(QMainWindow):
             return False
         return any(token in model_id for token in ('gpt', 'claude', 'gemini', 'llama', 'qwen', 'mistral', 'deepseek', 'o1', 'o3', 'o4'))
 
-    def _fetch_openrouter_models(self, api_key, purpose, notify=None):
+    def _fetch_openrouter_models(self, api_key, purpose, notify=None, preferred_model=None):
         notify = notify or self.update_message_box
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -2617,7 +2804,13 @@ class TranscriptionWindow(QMainWindow):
         max_items = 250
         if len(normalized) > max_items:
             notify(f"ℹ️ OpenRouter: lista filtrada contém {len(normalized)} modelos. Mostrando os {max_items} primeiros para manter a UI responsiva.")
-            normalized = normalized[:max_items]
+            trimmed = normalized[:max_items]
+            if preferred_model and not any(value == preferred_model for _label, value in trimmed):
+                preferred_entry = next((item for item in normalized[max_items:] if item[1] == preferred_model), None)
+                if preferred_entry is not None:
+                    trimmed[-1] = preferred_entry
+                    trimmed.sort(key=lambda x: x[0].lower())
+            normalized = trimmed
         return normalized
 
     def _build_model_refresh_error_message(self, provider, error):
@@ -2633,23 +2826,23 @@ class TranscriptionWindow(QMainWindow):
             )
         return f"⚠️ Falha ao atualizar modelos de {provider}: {error}."
 
-    def _get_models_for_provider(self, provider, purpose, fetch_remote=False, api_key=None, notify=None):
+    def _resolve_models_for_provider(self, provider, purpose, fetch_remote=False, api_key=None, notify=None, preferred_model=None):
         """``api_key``/``notify`` permitem chamar fora da thread da UI sem tocar nos widgets."""
         notify = notify or self.update_message_box
         cache_key = (provider, purpose)
         fallback = self._fallback_models(provider, purpose)
         if not fetch_remote and cache_key in self.model_cache:
-            return self.model_cache[cache_key]
+            return self.model_cache[cache_key], True
         if not fetch_remote:
-            return fallback
+            return fallback, False
         if api_key is None:
             api_key = self._get_provider_key(provider, purpose)
         if provider in ("JustPostProcess", "JustGenerateDocx", "None"):
             notify(f"ℹ️ {provider}: usando lista local de modelos/serviços disponíveis.")
-            return fallback
+            return fallback, False
         if not api_key and provider != "AssemblyAI":
             notify(f"⚠️ Informe a API Key de {provider} para atualizar modelos em tempo real. Usando lista local.")
-            return fallback
+            return fallback, False
         try:
             if provider in ("gpt-4o-transcribe", "OpenAI"):
                 models = self._fetch_openai_models(api_key, purpose)
@@ -2658,7 +2851,7 @@ class TranscriptionWindow(QMainWindow):
             elif provider == "Gemini":
                 models = self._fetch_google_models(api_key, purpose)
             elif provider == "OpenRouter":
-                models = self._fetch_openrouter_models(api_key, purpose, notify=notify)
+                models = self._fetch_openrouter_models(api_key, purpose, notify=notify, preferred_model=preferred_model)
             elif provider == "Soniox":
                 models = self._fetch_soniox_models(api_key)
             elif provider == "AssemblyAI":
@@ -2667,60 +2860,108 @@ class TranscriptionWindow(QMainWindow):
                 models = fallback
             if not models:
                 notify(f"⚠️ {provider}: nenhum modelo compatível retornado pela API. Usando lista local.")
-                return fallback
+                return fallback, False
             self.model_cache[cache_key] = models
             notify(f"✅ {provider}: {len(models)} modelo(s) carregado(s) em tempo real.")
-            return models
+            return models, True
         except Exception as e:
             notify(f"{self._build_model_refresh_error_message(provider, e)} Usando lista local.")
-            return fallback
+            return fallback, False
+
+    def _get_models_for_provider(self, provider, purpose, fetch_remote=False, api_key=None, notify=None, preferred_model=None):
+        models, _from_remote = self._resolve_models_for_provider(
+            provider,
+            purpose,
+            fetch_remote=fetch_remote,
+            api_key=api_key,
+            notify=notify,
+            preferred_model=preferred_model,
+        )
+        return models
+
+    def _apply_transcription_models(self, provider, models, from_remote=False):
+        options = self._transcription_options_with_saved(provider, models, from_remote=from_remote)
+        preferred = self._preferred_transcription_combo_value(provider, options)
+        self._populate_combo(self.transcription_model_combo, options, preferred_value=preferred)
+        if from_remote:
+            current_data = self.transcription_model_combo.currentData()
+            current_label = self.transcription_model_combo.currentText().strip()
+            if current_data and current_data == self._saved_transcription_models.get(provider) and current_label:
+                self._saved_transcription_model_labels[provider] = current_label
+
+    def _apply_post_models(self, provider, models, from_remote=False):
+        preferred_post = None
+        if self._pending_post_model and self._pending_post_model[0] == provider:
+            pending_id = self._pending_post_model[1]
+            if any(value == pending_id for _label, value in models):
+                preferred_post = pending_id
+                self._pending_post_model = None
+            elif from_remote:
+                self._pending_post_model = None
+        self._populate_combo(self.post_model_combo, models, preferred_value=preferred_post)
 
     def _refresh_model_combos_async(self):
+        transcription_provider = self._current_transcription_service()
+        post_provider = self._current_post_provider()
+        pending_post_model = (
+            self._pending_post_model[1]
+            if self._pending_post_model and self._pending_post_model[0] == post_provider
+            else None
+        )
         jobs = [
-            (purpose, provider, self._get_provider_key(provider, purpose))
-            for purpose, provider in (
-                ('transcription', self._current_transcription_service()),
-                ('post', self._current_post_provider()),
-            )
+            ('transcription', transcription_provider, self._get_provider_key(transcription_provider, 'transcription'), self._saved_transcription_models.get(transcription_provider)),
+            ('post', post_provider, self._get_provider_key(post_provider, 'post'), pending_post_model),
         ]
 
         def worker():
-            for purpose, provider, api_key in jobs:
-                models = self._get_models_for_provider(
+            for purpose, provider, api_key, preferred_model in jobs:
+                models, from_remote = self._resolve_models_for_provider(
                     provider, purpose, fetch_remote=True, api_key=api_key,
                     notify=self.worker_signals.message.emit,
+                    preferred_model=preferred_model,
                 )
-                self.remote_models_ready.emit(purpose, provider, models)
+                self.remote_models_ready.emit(purpose, provider, models, from_remote)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _apply_remote_models(self, purpose, provider, models):
+    def _apply_remote_models(self, purpose, provider, models, from_remote=True):
         if purpose == 'transcription':
             if provider == self._current_transcription_service():
-                preferred = self._preferred_transcription_combo_value(provider, models)
-                self._populate_combo(self.transcription_model_combo, models, preferred_value=preferred)
+                self._apply_transcription_models(provider, models, from_remote=from_remote)
         elif provider == self._current_post_provider():
-            self._populate_combo(self.post_model_combo, models)
+            self._apply_post_models(provider, models, from_remote=from_remote)
 
     def _refresh_model_combos(self, fetch_remote=False, target=None):
         transcription_provider = self._current_transcription_service()
         post_provider = self._current_post_provider()
         if target in (None, 'transcription'):
-            models = self._get_models_for_provider(transcription_provider, 'transcription', fetch_remote=fetch_remote)
-            preferred = self._preferred_transcription_combo_value(transcription_provider, models)
-            self._populate_combo(self.transcription_model_combo, models, preferred_value=preferred)
-        if target in (None, 'post'):
-            self._populate_combo(
-                self.post_model_combo,
-                self._get_models_for_provider(post_provider, 'post', fetch_remote=fetch_remote),
+            models, from_remote = self._resolve_models_for_provider(
+                transcription_provider,
+                'transcription',
+                fetch_remote=fetch_remote,
+                preferred_model=self._saved_transcription_models.get(transcription_provider),
             )
+            self._apply_transcription_models(transcription_provider, models, from_remote=from_remote)
+        if target in (None, 'post'):
+            pending_post = (
+                self._pending_post_model[1]
+                if self._pending_post_model and self._pending_post_model[0] == post_provider
+                else None
+            )
+            models, from_remote = self._resolve_models_for_provider(
+                post_provider,
+                'post',
+                fetch_remote=fetch_remote,
+                preferred_model=pending_post,
+            )
+            self._apply_post_models(post_provider, models, from_remote=from_remote)
 
     def _on_transcription_provider_toggled(self, checked):
         if not checked:
             return
         self.update_ui_visibility()
         current_provider = self._current_transcription_service()
-        if current_provider != self._last_transcription_provider and not self._startup_loading:
+        if current_provider != self._last_transcription_provider and not self._startup_loading and not self._loading_settings:
             self._refresh_model_combos(fetch_remote=True, target='transcription')
             self._last_transcription_provider = current_provider
 
@@ -2729,7 +2970,8 @@ class TranscriptionWindow(QMainWindow):
             return
         self.update_ui_visibility()
         current_provider = self._current_post_provider()
-        if current_provider != self._last_post_provider and not self._startup_loading:
+        if current_provider != self._last_post_provider and not self._startup_loading and not self._loading_settings:
+            self._pending_post_model = None
             self._refresh_model_combos(fetch_remote=True, target='post')
             self._last_post_provider = current_provider
 
@@ -2777,6 +3019,111 @@ class TranscriptionWindow(QMainWindow):
             self.worker_signals.message.emit(f"⚠️ Aviso: Não foi possível aplicar sufixo ao arquivo final: {e}")
             return file_path
 
+    def _is_auto_fetch_mode(self):
+        return (
+            AUTO_FETCH_AVAILABLE
+            and self.input_mode_auto_radio.isChecked()
+            and not (self.service_just_post_process.isChecked() or self.service_just_docx.isChecked())
+        )
+
+    def _on_input_mode_toggled(self, checked):
+        if checked:
+            self.update_ui_visibility()
+
+    def _refresh_credentials_status_label(self):
+        if not hasattr(self, 'credentials_status_label'):
+            return
+        if not AUTO_FETCH_AVAILABLE or get_credentials_summary is None:
+            self.credentials_status_label.setText("⚠️ Automação indisponível")
+            self.credentials_status_label.setStyleSheet("color: #b71c1c; font-size: 11px;")
+            return
+
+        summary = get_credentials_summary()
+        if not summary.get("keyring_ok"):
+            self.credentials_status_label.setText("⚠️ Cofre seguro do sistema indisponível")
+            self.credentials_status_label.setStyleSheet("color: #b71c1c; font-size: 11px;")
+            return
+
+        zoom_ok = summary.get("zoom_ready")
+        pje_ok = summary.get("pje_ready")
+        if zoom_ok and pje_ok:
+            totp_mode = "2FA automático" if summary.get("totp_configured") else "2FA manual"
+            self.credentials_status_label.setText(f"✅ Credenciais prontas ({totp_mode})")
+            self.credentials_status_label.setStyleSheet("color: #1b5e20; font-size: 11px;")
+        else:
+            missing = []
+            if not zoom_ok:
+                missing.append("Zoom")
+            if not pje_ok:
+                missing.append("PJe")
+            self.credentials_status_label.setText(f"⚠️ Pendente: {', '.join(missing)}")
+            self.credentials_status_label.setStyleSheet("color: #b71c1c; font-size: 11px;")
+
+    def open_credentials_dialog(self):
+        if not AUTO_FETCH_AVAILABLE or CredentialsDialog is None:
+            QMessageBox.warning(
+                self,
+                "Recurso indisponível",
+                "Os módulos de automação (playwright/keyring/pyotp) não estão disponíveis.",
+            )
+            return
+        dialog = CredentialsDialog(self)
+        dialog.exec()
+        self._refresh_credentials_status_label()
+
+    def browse_batch_output_dir(self):
+        start_dir = self.batch_output_dir_input.text().strip() or get_download_dir()
+        if not os.path.isdir(start_dir):
+            start_dir = get_download_dir()
+        selected = QFileDialog.getExistingDirectory(self, "Selecionar pasta de destino do lote", start_dir)
+        if selected:
+            self.batch_output_dir_input.setText(os.path.normpath(selected))
+            self.save_settings()
+
+    def cancel_batch_run(self):
+        if self.batch_cancel_event is not None:
+            self.batch_cancel_event.set()
+            self.cancel_batch_btn.setEnabled(False)
+            self.cancel_batch_btn.setText("⏹️ Parando...")
+            self.update_message_box("⏹️ Interrupção solicitada. Aguardando conclusão segura da etapa atual...")
+
+    def _on_batch_status_changed(self, text):
+        if self.running and text:
+            self.transcribe_btn.setText(text)
+
+    def _handle_interaction_request(self, req):
+        try:
+            if req.kind == "manual_action":
+                reply = QMessageBox.information(
+                    self,
+                    req.title,
+                    req.message,
+                    QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Ok,
+                )
+                req.result = (reply == QMessageBox.StandardButton.Ok)
+            elif req.kind == "totp_code":
+                code, ok = QInputDialog.getText(self, req.title, req.message)
+                req.result = code.strip() if ok and code.strip() else None
+            elif req.kind == "hearing_selection":
+                if HearingSelectionDialog is None:
+                    req.result = req.items
+                else:
+                    dlg = HearingSelectionDialog(req.items or [], req.target_date, self)
+                    req.result = dlg.get_selected_items() if dlg.exec() == QDialog.DialogCode.Accepted else None
+            else:
+                req.result = None
+        except Exception:
+            req.result = None
+        finally:
+            req.event.set()
+
+    def _effective_post_model_for_settings(self):
+        current_post_provider = self._current_post_provider()
+        if self._pending_post_model and self._pending_post_model[0] == current_post_provider:
+            return self._pending_post_model[1]
+        return self._selected_post_model()
+
     def save_settings(self):
         """Salva as configurações atuais da interface em um arquivo JSON."""
         settings = {
@@ -2794,12 +3141,16 @@ class TranscriptionWindow(QMainWindow):
             'use_openrouter': self.use_openrouter_radio.isChecked(),
             'use_none': self.use_none_radio.isChecked(),
             'transcription_model': self._selected_transcription_model(),
-            'post_model': self._selected_post_model(),
+            'transcription_models_by_provider': dict(self._saved_transcription_models),
+            'transcription_model_labels_by_provider': dict(self._saved_transcription_model_labels),
+            'post_model': self._effective_post_model_for_settings(),
             'generate_docx': self.generate_docx_checkbox.isChecked(),
             
             'num_interlocutors': self.num_input.text(),
             'speaker_identification': self.speaker_identification_cb.isChecked(),
-            'last_audio_dir': self.last_audio_dir
+            'last_audio_dir': self.last_audio_dir,
+            'input_mode': 'auto' if self.input_mode_auto_radio.isChecked() else 'local',
+            'batch_output_dir': self.batch_output_dir_input.text().strip(),
         }
         try:
             settings_path = os.path.join(os.path.expanduser('~'), '.kiwiscribe_settings.json')
@@ -2815,9 +3166,14 @@ class TranscriptionWindow(QMainWindow):
         if not os.path.exists(settings_path):
             return
 
+        self._loading_settings = True
         try:
             with open(settings_path, 'r', encoding='utf-8') as f:
                 settings = json.load(f)
+
+            self._saved_transcription_models = {}
+            self._saved_transcription_model_labels = {}
+            self._pending_post_model = None
 
             # Restaura Serviço de Transcrição
             if settings.get('service_assembly', True): self.service_assembly.setChecked(True)
@@ -2839,26 +3195,56 @@ class TranscriptionWindow(QMainWindow):
             if 'num_interlocutors' in settings:
                 self.num_input.setText(settings['num_interlocutors'])
 
+            raw_models_by_provider = settings.get('transcription_models_by_provider')
+            if isinstance(raw_models_by_provider, dict):
+                for provider, model_id in raw_models_by_provider.items():
+                    if isinstance(provider, str) and self._is_valid_saved_transcription_model(provider, model_id):
+                        self._saved_transcription_models[provider] = model_id.strip()
+
+                raw_labels_by_provider = settings.get('transcription_model_labels_by_provider')
+                if isinstance(raw_labels_by_provider, dict):
+                    for provider, label in raw_labels_by_provider.items():
+                        if (
+                            provider in self._saved_transcription_models
+                            and isinstance(label, str)
+                            and label.strip()
+                        ):
+                            self._saved_transcription_model_labels[provider] = label.strip()
+            else:
+                active_provider = self._current_transcription_service()
+                flat_model = settings.get('transcription_model')
+                if self._is_valid_saved_transcription_model(active_provider, flat_model):
+                    self._saved_transcription_models[active_provider] = flat_model.strip()
+
+            saved_post_model = settings.get('post_model')
+            if isinstance(saved_post_model, str) and saved_post_model.strip():
+                self._pending_post_model = (self._current_post_provider(), saved_post_model.strip())
+
             self._refresh_model_combos()
-            if settings.get('transcription_model'):
-                index = self.transcription_model_combo.findData(settings['transcription_model'])
-                if index >= 0:
-                    self.transcription_model_combo.setCurrentIndex(index)
-            if settings.get('post_model'):
-                index = self.post_model_combo.findData(settings['post_model'])
-                if index >= 0:
-                    self.post_model_combo.setCurrentIndex(index)
+            self._last_transcription_provider = self._current_transcription_service()
+            self._last_post_provider = self._current_post_provider()
 
             self.generate_docx_checkbox.setChecked(settings.get('generate_docx', False))
 
             last_audio_dir = settings.get('last_audio_dir') or ""
             self.last_audio_dir = os.path.normpath(last_audio_dir) if last_audio_dir else ""
 
+            batch_output_dir = (settings.get('batch_output_dir') or "").strip()
+            if batch_output_dir:
+                self.batch_output_dir_input.setText(os.path.normpath(batch_output_dir))
+
+            if settings.get('input_mode') == 'auto' and AUTO_FETCH_AVAILABLE:
+                self.input_mode_auto_radio.setChecked(True)
+            else:
+                self.input_mode_local_radio.setChecked(True)
+
             # Atualiza visibilidade após restaurar
             self.update_ui_visibility()
             
         except Exception as e:
             print(f"Erro ao carregar configurações: {e}")
+        finally:
+            self._loading_settings = False
 
 
     def update_ui_visibility(self):
@@ -2880,14 +3266,23 @@ class TranscriptionWindow(QMainWindow):
             is_openrouter_post = self.use_openrouter_radio.isChecked()
             is_no_post = self.use_none_radio.isChecked()
 
+            local_only_service = is_just_post_process or is_just_docx
+            self.input_mode_auto_radio.setEnabled(AUTO_FETCH_AVAILABLE and not local_only_service)
+            if local_only_service and self.input_mode_auto_radio.isChecked():
+                self.input_mode_local_radio.blockSignals(True)
+                self.input_mode_local_radio.setChecked(True)
+                self.input_mode_local_radio.blockSignals(False)
+
+            is_auto_mode = self._is_auto_fetch_mode()
+
         # Visibilidade Nº Interlocutores (só AssemblyAI)
             self.num_container.setVisible(is_assembly_service)
 
-        # Visibilidade dos campos de arquivo
-        # Se for "Apenas Pós-processar", esconde Áudio e mostra Transcrição.
-        # Caso contrário, mostra Áudio e esconde Transcrição.
-            self.audio_group_container.setVisible(not (is_just_post_process or is_just_docx))
-            self.transcription_group_container.setVisible(is_just_post_process or is_just_docx)
+        # Visibilidade dos campos de arquivo (Modo Local vs Download Automático)
+            self.local_files_container.setVisible(not is_auto_mode)
+            self.auto_fetch_container.setVisible(is_auto_mode)
+            self.audio_group_container.setVisible(not local_only_service)
+            self.transcription_group_container.setVisible(local_only_service)
 
         # Visibilidade dos campos/containers de API/Credenciais
             api_visible = not is_just_docx
@@ -2897,7 +3292,6 @@ class TranscriptionWindow(QMainWindow):
             self.api_gemini_container.setVisible(api_visible and (is_gemini_service or is_gemini_post))
             self.api_soniox_container.setVisible(api_visible and is_soniox_service)
             self.api_openrouter_container.setVisible(api_visible and (is_openrouter_service or is_openrouter_post))
-        # Removida a linha que referenciada google_credentials_label
 
         # Atualiza o texto do botão principal e tooltip
             service_name = ""
@@ -2909,7 +3303,7 @@ class TranscriptionWindow(QMainWindow):
             elif is_just_post_process: service_name = "Pós-processar Arquivo"
             elif is_just_docx: service_name = "Gerar DOCX"
 
-            self.transcription_model_combo.setEnabled(not (is_just_post_process or is_just_docx))
+            self.transcription_model_combo.setEnabled(not local_only_service)
             self.use_claude_radio.setEnabled(not is_just_docx)
             self.use_openai_radio.setEnabled(not is_just_docx)
             self.use_gemini_radio.setEnabled(not is_just_docx)
@@ -2931,7 +3325,26 @@ class TranscriptionWindow(QMainWindow):
             else:
                 self.generate_docx_checkbox.setEnabled(DOCX_GENERATOR_AVAILABLE)
 
-            if is_just_docx:
+            post_processor_name = ""
+            if is_claude_post: post_processor_name = "Claude"
+            elif is_openai_post: post_processor_name = "OpenAI"
+            elif is_gemini_post: post_processor_name = "Gemini"
+            elif is_openrouter_post: post_processor_name = "OpenRouter"
+
+            if is_auto_mode:
+                if is_no_post:
+                    self.transcribe_btn.setText(f"🚀 Baixar e Transcrever Lote ({service_name})")
+                    self.transcribe_btn.setToolTip(
+                        f"Baixa áudios do Zoom e atas do PJe para a data escolhida e transcreve com {service_name}."
+                    )
+                else:
+                    self.transcribe_btn.setText(
+                        f"🚀 Baixar e Transcrever Lote ({service_name} + {post_processor_name})"
+                    )
+                    self.transcribe_btn.setToolTip(
+                        f"Baixa áudios do Zoom e atas do PJe para a data escolhida e executa {service_name} + {post_processor_name}."
+                    )
+            elif is_just_docx:
                 self.transcribe_btn.setText("📝 Gerar DOCX")
                 self.transcribe_btn.setToolTip("Gera DOCX a partir do TXT selecionado e ata opcional.")
             elif is_just_post_process:
@@ -2941,11 +3354,6 @@ class TranscriptionWindow(QMainWindow):
                 self.transcribe_btn.setText(f"🏁 Iniciar Transcrição ({service_name})")
                 self.transcribe_btn.setToolTip(f"Inicia apenas a transcrição do áudio com {service_name}.")
             else:
-                post_processor_name = ""
-                if is_claude_post: post_processor_name = "Claude"
-                elif is_openai_post: post_processor_name = "OpenAI"
-                elif is_gemini_post: post_processor_name = "Gemini"
-                elif is_openrouter_post: post_processor_name = "OpenRouter"
                 self.transcribe_btn.setText(f"🚀 Iniciar ({service_name} + {post_processor_name})")
                 self.transcribe_btn.setToolTip(f"Inicia a transcrição ({service_name}) e depois pós-processamento ({post_processor_name}).")
         finally:
@@ -3085,12 +3493,14 @@ class TranscriptionWindow(QMainWindow):
             self.update_message_box(f"Arquivo selecionado (fallback): {file_path}")
 
     def start_transcription(self):
-        """Valida entradas e inicia a transcrição/pós-processamento."""
+        """Valida entradas e inicia a transcrição/pós-processamento (local ou lote Zoom+PJe)."""
         if self.running:
             self.update_message_box("Aguarde, um processo já está em execução.")
             return
 
-        # --- Validações --- MODIFICADO
+        is_auto_mode = self._is_auto_fetch_mode()
+
+        # --- Validações ---
         audio_path = self.audio_input.text().strip()
         ata_path = self.ata_input.text().strip()
         assembly_key = self.api_key_assembly_input.text().strip()
@@ -3102,47 +3512,96 @@ class TranscriptionWindow(QMainWindow):
         soniox_key = self.api_key_soniox_input.text().strip()
         openrouter_key = self.api_key_openrouter_input.text().strip()
 
-        # Validação Áudio OU Transcrição
-        if self.service_just_post_process.isChecked() or self.service_just_docx.isChecked():
-            # Validação para modo "Apenas Pós-processar"
-             transcription_file = self.transcription_input.text().strip()
-             if not transcription_file:
-                  self.update_message_box("❌ Erro: Selecione um arquivo de texto com a transcrição.")
-                  return
-             if not os.path.exists(transcription_file):
-                  self.update_message_box(f"❌ Erro: Arquivo de transcrição não encontrado em '{transcription_file}'.")
-                  return
-             # Para esse modo, usamos o arquivo de transcrição como 'audio_path' para passar pro workflow (gambiarra consciente)
-             # O workflow vai tratar diferente baseada em flag ou apenas pular transcrição
-             audio_path = transcription_file 
-        else:
-            # Validação Padrão (Áudio)
-            if not audio_path:
-                 self.update_message_box("❌ Erro: Selecione um arquivo de áudio ou forneça um URL.")
-                 return
-            is_url = audio_path.startswith('http://') or audio_path.startswith('https://')
-            if not is_url:
-                # Remove aspas e verifica existência
-                if (audio_path.startswith("'") and audio_path.endswith("'")) or \
-                   (audio_path.startswith('"') and audio_path.endswith('"')):
-                     audio_path = audio_path[1:-1]
-                     self.audio_input.setText(audio_path)
-                if not os.path.exists(audio_path):
-                     self.update_message_box(f"❌ Erro: Arquivo de áudio não encontrado em '{audio_path}'.")
-                     return
+        batch_credentials = None
+        batch_output_dir = ""
+        target_date = None
 
-        # Validação Ata
-        if ata_path:
-            if (ata_path.startswith("'") and ata_path.endswith("'")) or \
-               (ata_path.startswith('"') and ata_path.endswith('"')):
-                 ata_path = ata_path[1:-1]
-                 self.ata_input.setText(ata_path)
-            if not os.path.exists(ata_path):
-                 self.update_message_box(f"⚠️ Aviso: Arquivo da ata '{ata_path}' não encontrado. Continuando sem ele.")
-                 ata_path = ""
-                 self.ata_input.setText("")
+        if is_auto_mode:
+            if not AUTO_FETCH_AVAILABLE or load_credentials is None or get_credentials_summary is None:
+                self.update_message_box("❌ Erro: Módulos de automação (Zoom + PJe) indisponíveis.")
+                return
+
+            summary = get_credentials_summary()
+            if not summary.get("keyring_ok"):
+                self.update_message_box(
+                    "❌ Erro: O cofre seguro de credenciais do sistema operacional não está disponível "
+                    f"({summary.get('keyring_backend')}). Não é possível ler/salvar senhas do Zoom e PJe."
+                )
+                return
+
+            batch_credentials = load_credentials(strict=False)
+            missing_creds = (
+                not batch_credentials.zoom_email
+                or not batch_credentials.zoom_password
+                or not clean_cpf(batch_credentials.pje_cpf)
+                or not batch_credentials.pje_password
+            )
+            if missing_creds:
+                reply = QMessageBox.question(
+                    self,
+                    "Credenciais não configuradas",
+                    "É necessário configurar o e-mail/senha do Zoom e o CPF/senha do PJe antes de iniciar.\n\n"
+                    "Deseja abrir a janela de Credenciais agora?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    self.open_credentials_dialog()
+                    batch_credentials = load_credentials(strict=False)
+                    missing_creds = (
+                        not batch_credentials.zoom_email
+                        or not batch_credentials.zoom_password
+                        or not clean_cpf(batch_credentials.pje_cpf)
+                        or not batch_credentials.pje_password
+                    )
+                if missing_creds:
+                    self.update_message_box("❌ Erro: Configure as credenciais do Zoom e do PJe antes de iniciar o lote.")
+                    return
+
+            batch_output_dir = self.batch_output_dir_input.text().strip() or get_download_dir()
+            target_date = self.hearing_date_edit.date().toPyDate()
         else:
-             self.update_message_box("ℹ️ Info: Arquivo da ata não fornecido.")
+            # Validação Áudio OU Transcrição
+            if self.service_just_post_process.isChecked() or self.service_just_docx.isChecked():
+                # Validação para modo "Apenas Pós-processar"
+                 transcription_file = self.transcription_input.text().strip()
+                 if not transcription_file:
+                      self.update_message_box("❌ Erro: Selecione um arquivo de texto com a transcrição.")
+                      return
+                 if not os.path.exists(transcription_file):
+                      self.update_message_box(f"❌ Erro: Arquivo de transcrição não encontrado em '{transcription_file}'.")
+                      return
+                 # Para esse modo, usamos o arquivo de transcrição como 'audio_path' para passar pro workflow (gambiarra consciente)
+                 # O workflow vai tratar diferente baseada em flag ou apenas pular transcrição
+                 audio_path = transcription_file 
+            else:
+                # Validação Padrão (Áudio)
+                if not audio_path:
+                     self.update_message_box("❌ Erro: Selecione um arquivo de áudio ou forneça um URL.")
+                     return
+                is_url = audio_path.startswith('http://') or audio_path.startswith('https://')
+                if not is_url:
+                    # Remove aspas e verifica existência
+                    if (audio_path.startswith("'") and audio_path.endswith("'")) or \
+                       (audio_path.startswith('"') and audio_path.endswith('"')):
+                         audio_path = audio_path[1:-1]
+                         self.audio_input.setText(audio_path)
+                    if not os.path.exists(audio_path):
+                         self.update_message_box(f"❌ Erro: Arquivo de áudio não encontrado em '{audio_path}'.")
+                         return
+
+            # Validação Ata
+            if ata_path:
+                if (ata_path.startswith("'") and ata_path.endswith("'")) or \
+                   (ata_path.startswith('"') and ata_path.endswith('"')):
+                     ata_path = ata_path[1:-1]
+                     self.ata_input.setText(ata_path)
+                if not os.path.exists(ata_path):
+                     self.update_message_box(f"⚠️ Aviso: Arquivo da ata '{ata_path}' não encontrado. Continuando sem ele.")
+                     ata_path = ""
+                     self.ata_input.setText("")
+            else:
+                 self.update_message_box("ℹ️ Info: Arquivo da ata não fornecido.")
 
         # Valida chaves/credenciais necessárias
         is_docx_only = self.service_just_docx.isChecked()
@@ -3192,6 +3651,7 @@ class TranscriptionWindow(QMainWindow):
         self.saved_keys = load_api_keys()
 
         # Salva Preferências da Sessão (Service, Post-processor, etc)
+        self._remember_current_transcription_model(save=False)
         self.save_settings()
 
         # --- Inicia a Thread ---
@@ -3204,6 +3664,8 @@ class TranscriptionWindow(QMainWindow):
         transcription_model = self._selected_transcription_model()
         post_model = self._selected_post_model()
         generate_docx = self.generate_docx_checkbox.isChecked() or (selected_service == "JustGenerateDocx")
+        num_interlocutors_str = self.num_input.text().strip()
+        num_interlocutors = int(num_interlocutors_str) if num_interlocutors_str.isdigit() else 0
 
         # Snapshot da escolha de pós-processamento no thread da GUI (evita leitura
         # de widgets a partir do thread de trabalho, que pode retornar estado obsoleto
@@ -3227,36 +3689,76 @@ class TranscriptionWindow(QMainWindow):
         self.update_message_box(f"ℹ️ Versão do Kiwiscribe: {APP_VERSION}")
 
         use_speaker_identification = self.service_assembly.isChecked() and self.speaker_identification_cb.isChecked()
-        self.transcription_thread = threading.Thread(
-            target=self.perform_transcription_workflow,
-            args=(
-                audio_path,
-                ata_path,
-                assembly_key,
-                openai_transcription_key,
-                openai_post_key,
-                claude_key,
-                gemini_transcription_key,
-                gemini_post_key,
-                soniox_key,
-                openrouter_key,
-                selected_service,
-                use_speaker_identification,
-                transcription_model,
-                post_model,
-                generate_docx,
-                post_processor,
-            ),
-            daemon=True
-        )
+        if is_auto_mode:
+            self.batch_cancel_event = threading.Event()
+            self.cancel_batch_btn.setEnabled(True)
+            self.cancel_batch_btn.setText("⏹️ Parar Lote")
+            self.cancel_batch_btn.setVisible(True)
+            self.update_message_box(
+                f"🌐 Modo automático (Zoom + PJe) ativado para a data {target_date.strftime('%d/%m/%Y')}."
+            )
+            self.transcription_thread = threading.Thread(
+                target=self.perform_batch_workflow,
+                args=(
+                    target_date,
+                    batch_output_dir,
+                    batch_credentials,
+                    assembly_key,
+                    openai_transcription_key,
+                    openai_post_key,
+                    claude_key,
+                    gemini_transcription_key,
+                    gemini_post_key,
+                    soniox_key,
+                    openrouter_key,
+                    selected_service,
+                    use_speaker_identification,
+                    transcription_model,
+                    post_model,
+                    generate_docx,
+                    post_processor,
+                    num_interlocutors,
+                ),
+                daemon=True,
+            )
+        else:
+            self.transcription_thread = threading.Thread(
+                target=self.perform_transcription_workflow,
+                args=(
+                    audio_path,
+                    ata_path,
+                    assembly_key,
+                    openai_transcription_key,
+                    openai_post_key,
+                    claude_key,
+                    gemini_transcription_key,
+                    gemini_post_key,
+                    soniox_key,
+                    openrouter_key,
+                    selected_service,
+                    use_speaker_identification,
+                    transcription_model,
+                    post_model,
+                    generate_docx,
+                    post_processor,
+                    num_interlocutors,
+                ),
+                daemon=True
+            )
         self.transcription_thread.start()
 
     def close_app(self):
         """Fecha a aplicação."""
-        # (Código mantido como antes)
         print("Encerrando a aplicação...")
         self.running = False
+        if self.batch_cancel_event is not None:
+            self.batch_cancel_event.set()
         self.close()
+
+    def closeEvent(self, event):
+        if not self._startup_loading and not self._loading_settings:
+            self.save_settings()
+        super().closeEvent(event)
 
 
     # NOVO: Função para Transcrição com Gemini
@@ -3896,6 +4398,75 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
 
 
 
+    def perform_batch_workflow(
+        self,
+        target_date,
+        base_output_dir,
+        credentials,
+        api_key_assembly,
+        api_key_openai_transcription,
+        api_key_openai_post,
+        api_key_claude,
+        api_key_gemini_transcription,
+        api_key_gemini_post,
+        api_key_soniox,
+        api_key_openrouter,
+        selected_service,
+        use_speaker_identification=False,
+        transcription_model=None,
+        post_model=None,
+        generate_docx=False,
+        post_processor=None,
+        num_interlocutors=0,
+    ):
+        """Executa download (Zoom + PJe) e pipeline de transcrição em lote (roda em background)."""
+        try:
+            bridge = InteractionBridge(
+                dispatch_fn=self.interaction_requested.emit,
+                cancel_event=self.batch_cancel_event,
+            )
+
+            def _transcribe_one(audio_path, ata_path, log_prefix):
+                return self._run_single_transcription(
+                    audio_path,
+                    ata_path,
+                    api_key_assembly,
+                    api_key_openai_transcription,
+                    api_key_openai_post,
+                    api_key_claude,
+                    api_key_gemini_transcription,
+                    api_key_gemini_post,
+                    api_key_soniox,
+                    api_key_openrouter,
+                    selected_service,
+                    use_speaker_identification=use_speaker_identification,
+                    transcription_model=transcription_model,
+                    post_model=post_model,
+                    generate_docx=generate_docx,
+                    post_processor=post_processor,
+                    num_interlocutors=num_interlocutors,
+                    log_prefix=log_prefix,
+                    emit_finished=False,
+                )
+
+            runner = HearingBatchRunner(
+                target_date=target_date,
+                base_output_dir=base_output_dir,
+                credentials=credentials,
+                transcribe_item_fn=_transcribe_one,
+                interaction_bridge=bridge,
+                log_cb=self.worker_signals.message.emit,
+                cancel_event=self.batch_cancel_event,
+                status_cb=self.batch_status_changed.emit,
+            )
+            runner.run()
+        except Exception as e:
+            import traceback
+            self.worker_signals.message.emit(f"❌ Erro inesperado no fluxo em lote: {str(e)}")
+            print(f"Traceback Batch Workflow Error:\n{traceback.format_exc()}")
+        finally:
+            self.worker_signals.finished.emit()
+
     def perform_transcription_workflow(
         self,
         file_path_or_url,
@@ -3914,16 +4485,70 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
         post_model=None,
         generate_docx=False,
         post_processor=None,
+        num_interlocutors=None,
     ):
-        """Executa a transcrição e o pós-processamento (roda em background). use_speaker_identification: usar Speaker Identification da AssemblyAI com nomes da ata."""
-        # (Início da função igual à versão anterior: validação, prep. destino, extração ata)
+        """Executa a transcrição e o pós-processamento (roda em background)."""
+        self._run_single_transcription(
+            file_path_or_url,
+            ata_path,
+            api_key_assembly,
+            api_key_openai_transcription,
+            api_key_openai_post,
+            api_key_claude,
+            api_key_gemini_transcription,
+            api_key_gemini_post,
+            api_key_soniox,
+            api_key_openrouter,
+            selected_service,
+            use_speaker_identification=use_speaker_identification,
+            transcription_model=transcription_model,
+            post_model=post_model,
+            generate_docx=generate_docx,
+            post_processor=post_processor,
+            num_interlocutors=num_interlocutors,
+            log_prefix="",
+            emit_finished=True,
+        )
+
+    def _run_single_transcription(
+        self,
+        file_path_or_url,
+        ata_path,
+        api_key_assembly,
+        api_key_openai_transcription,
+        api_key_openai_post,
+        api_key_claude,
+        api_key_gemini_transcription,
+        api_key_gemini_post,
+        api_key_soniox,
+        api_key_openrouter,
+        selected_service,
+        use_speaker_identification=False,
+        transcription_model=None,
+        post_model=None,
+        generate_docx=False,
+        post_processor=None,
+        num_interlocutors=None,
+        log_prefix="",
+        emit_finished=True,
+    ):
+        """Núcleo reutilizável de transcrição, pós-processamento e geração de DOCX."""
         start_time_workflow = time.time()
         full_destination_path = None # Caminho do arquivo de transcrição inicial
         final_output_path = None # Caminho do arquivo final (pode ser o mesmo ou o formatado)
+        docx_output_path = None
+        signals = _PrefixedWorkerSignals(self.worker_signals, log_prefix) if log_prefix else self.worker_signals
+
+        if num_interlocutors is None:
+            try:
+                num_interlocutors_str = self.num_input.text()
+                num_interlocutors = int(num_interlocutors_str) if num_interlocutors_str.isdigit() else 0
+            except Exception:
+                num_interlocutors = 0
 
         try:
             # --- 1. Validação do Áudio e Preparação do Destino ---
-            self.worker_signals.message.emit(f"🔄 Validando fonte de áudio/texto: {os.path.basename(file_path_or_url)}")
+            signals.message.emit(f"🔄 Validando fonte de áudio/texto: {os.path.basename(file_path_or_url)}")
             is_url = file_path_or_url.startswith('http://') or file_path_or_url.startswith('https://')
             base_name = ""
             output_dir = get_download_dir() # Padrão
@@ -3935,9 +4560,9 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                     base_name = os.path.basename(url_path) if url_path and '.' in os.path.basename(url_path) else "audio_remoto"
                     base_name = os.path.splitext(base_name)[0]
                     duration = get_audio_duration_from_url(file_path_or_url)
-                    self.worker_signals.message.emit(f"🔗 Fonte de áudio é URL. Duração estimada: {ms_to_formatted_time(duration)}.")
+                    signals.message.emit(f"🔗 Fonte de áudio é URL. Duração estimada: {ms_to_formatted_time(duration)}.")
                 except Exception as e:
-                     self.worker_signals.message.emit(f"⚠️ Aviso: Não foi possível validar URL ou estimar duração: {e}. Continuando...")
+                     signals.message.emit(f"⚠️ Aviso: Não foi possível validar URL ou estimar duração: {e}. Continuando...")
                      base_name = "audio_remoto_validacao_falhou"
                      duration = 0
             else: # Arquivo local
@@ -3947,15 +4572,19 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                       if not file_path_or_url.lower().endswith('.txt'):
                           duration = get_audio_duration_from_path(file_path_or_url)
                           estimate = get_estimated_transcription_time(duration)
-                          self.worker_signals.message.emit(f"📄 Fonte de áudio é arquivo local. Duração: {ms_to_formatted_time(duration)}. Estimativa conclusão transcrição: ~{estimate}.")
+                          signals.message.emit(f"📄 Fonte de áudio é arquivo local. Duração: {ms_to_formatted_time(duration)}. Estimativa conclusão transcrição: ~{estimate}.")
                       else:
                           if selected_service == "JustGenerateDocx":
-                              self.worker_signals.message.emit("📄 Fonte é arquivo de texto local (geração direta de DOCX).")
+                              signals.message.emit("📄 Fonte é arquivo de texto local (geração direta de DOCX).")
                           else:
-                              self.worker_signals.message.emit("📄 Fonte é arquivo de texto local (Pós-processamento direto).")
+                              signals.message.emit("📄 Fonte é arquivo de texto local (Pós-processamento direto).")
                  else:
-                      self.worker_signals.error.emit(f"❌ Erro fatal: Arquivo local não encontrado em '{file_path_or_url}'.")
-                      return
+                      err_msg = f"❌ Erro fatal: Arquivo local não encontrado em '{file_path_or_url}'."
+                      if emit_finished:
+                          self.worker_signals.error.emit(err_msg)
+                      else:
+                          signals.message.emit(err_msg)
+                      return {"success": False, "error": err_msg}
 
             # Se for modo "Apenas Pós-processar", o base_name vem do arquivo de transcrição
             
@@ -3963,8 +4592,8 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
             
             # Define o nome do arquivo de transcrição inicial
             safe_base_name = re.sub(r'[\\/*?:"<>|\s]+', '_', base_name)
-            transcription_model = transcription_model or self._selected_transcription_model()
-            post_model = post_model or self._selected_post_model()
+            transcription_model = transcription_model or "default"
+            post_model = post_model or "none"
             transcription_suffix = f"_tts_{self._sanitize_model_tag(transcription_model)}"
             post_suffix = f"_post_{self._sanitize_model_tag(post_model)}"
             
@@ -3972,11 +4601,11 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                  # Se for input de texto, o full_destination_path é o próprio arquivo (para leitura)
                  full_destination_path = file_path_or_url
                  transcript_file_name = os.path.basename(file_path_or_url)
-                 self.worker_signals.message.emit(f"📄 Usando arquivo de transcrição existente: {full_destination_path}")
+                 signals.message.emit(f"📄 Usando arquivo de transcrição existente: {full_destination_path}")
             else:
                 transcript_file_name = safe_base_name + "_transcrito" + transcription_suffix + ".txt"
                 full_destination_path = os.path.join(output_dir, transcript_file_name)
-                self.worker_signals.message.emit(f"💾 Arquivo de transcrição inicial será salvo como: {full_destination_path}")
+                signals.message.emit(f"💾 Arquivo de transcrição inicial será salvo como: {full_destination_path}")
                 
             final_output_path = full_destination_path 
 
@@ -3986,25 +4615,29 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                     with open(full_destination_path, 'w', encoding='utf-8') as f:
                          f.write("")
                 except IOError as e:
-                     self.worker_signals.error.emit(f"❌ Erro fatal ao criar/limpar arquivo de destino '{full_destination_path}': {e}")
-                     return
+                     err_msg = f"❌ Erro fatal ao criar/limpar arquivo de destino '{full_destination_path}': {e}"
+                     if emit_finished:
+                         self.worker_signals.error.emit(err_msg)
+                     else:
+                         signals.message.emit(err_msg)
+                     return {"success": False, "error": err_msg}
 
             # --- 2. Extração da Ata (se fornecida) ---
             ata_info = {}
             if ata_path:
-                self.worker_signals.message.emit(f"⚖️ Processando arquivo da ata: {os.path.basename(ata_path)}...")
+                signals.message.emit(f"⚖️ Processando arquivo da ata: {os.path.basename(ata_path)}...")
                 ata_extraction_result = extract_info_from_ata(ata_path)
                 if isinstance(ata_extraction_result, str) and ata_extraction_result.startswith("Erro"):
-                     self.worker_signals.message.emit(f"⚠️ {ata_extraction_result}. O pós-processamento pode ser menos preciso.")
+                     signals.message.emit(f"⚠️ {ata_extraction_result}. O pós-processamento pode ser menos preciso.")
                      ata_info = {"error": ata_extraction_result}
                 elif isinstance(ata_extraction_result, dict):
                      ata_info = ata_extraction_result
                      formatted_ata = format_ata_info(ata_info)
-                     self.worker_signals.message.emit(f"📄 Informações da ata extraídas:\n---\n{formatted_ata}\n---")
+                     signals.message.emit(f"📄 Informações da ata extraídas:\n---\n{formatted_ata}\n---")
                 else:
-                     self.worker_signals.message.emit(f"⚠️ Aviso: Resultado inesperado da extração da ata.")
+                     signals.message.emit("⚠️ Aviso: Resultado inesperado da extração da ata.")
             else:
-                self.worker_signals.message.emit("ℹ️ Nenhum arquivo de ata fornecido.")
+                signals.message.emit("ℹ️ Nenhum arquivo de ata fornecido.")
                 ata_info = {"info": "Nenhuma ata fornecida."}
 
 
@@ -4014,22 +4647,20 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
             start_transcription_time = None
             if selected_service in ("JustPostProcess", "JustGenerateDocx"):
                 if selected_service == "JustGenerateDocx":
-                    self.worker_signals.message.emit("⏩ Pulando transcrição e pós-processamento (Modo Apenas Gerar DOCX selecionado).")
+                    signals.message.emit("⏩ Pulando transcrição e pós-processamento (Modo Apenas Gerar DOCX selecionado).")
                 else:
-                    self.worker_signals.message.emit("⏩ Pulando etapa de transcrição (Modo Apenas Pós-processar selecionado).")
+                    signals.message.emit("⏩ Pulando etapa de transcrição (Modo Apenas Pós-processar selecionado).")
                 transcript_success = True
             else:
-                self.worker_signals.message.emit(f"🎙️ Iniciando transcrição com {selected_service}...")
+                signals.message.emit(f"🎙️ Iniciando transcrição com {selected_service}...")
                 start_transcription_time = time.time()
 
             if selected_service == "AssemblyAI":
                 # (Lógica AssemblyAI mantida como antes)
                 try:
-                    num_interlocutors_str = self.num_input.text()
-                    num_interlocutors = int(num_interlocutors_str) if num_interlocutors_str.isdigit() else 0
                     effective_assembly_key = api_key_assembly if api_key_assembly else self.saved_keys.get('assembly_ai')
                     if not effective_assembly_key:
-                        self.worker_signals.message.emit(
+                        signals.message.emit(
                             "❌ Erro: API Key da AssemblyAI não configurada. "
                             "Informe-a na interface ou no arquivo .transcription_config.json (campo 'assembly_ai')."
                         )
@@ -4037,13 +4668,13 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                     aai.settings.api_key = effective_assembly_key
                     resolved_assembly_model = resolve_assemblyai_async_model(transcription_model)
                     if resolved_assembly_model != (transcription_model or "").strip():
-                        self.worker_signals.message.emit(
+                        signals.message.emit(
                             f"⚠️ {transcription_model or '(vazio)'} não é válido para áudio gravado na AssemblyAI. "
                             f"Usando {resolved_assembly_model}."
                         )
                         transcription_model = resolved_assembly_model
 
-                    self.worker_signals.message.emit(
+                    signals.message.emit(
                         f"🗣️ Configurando AssemblyAI ({transcription_model}; "
                         f"Interlocutores: {'Automático' if num_interlocutors == 0 else num_interlocutors})..."
                     )
@@ -4059,7 +4690,7 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                         config_params["word_boost"] = boost_terms
                         config_params["boost_param"] = "high"
                     if 0 < num_interlocutors <= 15: config_params["speakers_expected"] = num_interlocutors
-                    elif num_interlocutors > 15: self.worker_signals.message.emit("⚠️ Aviso: AssemblyAI suporta no máximo 15 interlocutores. Usando detecção automática.")
+                    elif num_interlocutors > 15: signals.message.emit("⚠️ Aviso: AssemblyAI suporta no máximo 15 interlocutores. Usando detecção automática.")
 
                     # Speaker Identification: nomes da ata como speakers (doc: https://www.assemblyai.com/docs/speech-understanding/speaker-identification)
                     if use_speaker_identification:
@@ -4073,9 +4704,9 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                                     }
                                 }
                             }
-                            self.worker_signals.message.emit(f"🔍 Speaker Identification ativado com {len(known_values)} nomes da ata: {', '.join(known_values[:5])}{'...' if len(known_values) > 5 else ''}")
+                            signals.message.emit(f"🔍 Speaker Identification ativado com {len(known_values)} nomes da ata: {', '.join(known_values[:5])}{'...' if len(known_values) > 5 else ''}")
                         else:
-                            self.worker_signals.message.emit("⚠️ Speaker Identification marcado, mas não foi possível obter nomes da ata (ata ausente ou sem dados). Transcrição sem identificação por nome.")
+                            signals.message.emit("⚠️ Speaker Identification marcado, mas não foi possível obter nomes da ata (ata ausente ou sem dados). Transcrição sem identificação por nome.")
 
                     config = aai.TranscriptionConfig(**config_params)
                     transcriber = aai.Transcriber()
@@ -4094,17 +4725,17 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                                    file.write(line)
                                    utterance_count += 1
                          if utterance_count > 0:
-                             self.worker_signals.message.emit(f"✅ Transcrição com AssemblyAI concluída ({utterance_count} falas).")
+                             signals.message.emit(f"✅ Transcrição com AssemblyAI concluída ({utterance_count} falas).")
                              transcript_success = True
                          else:
-                             self.worker_signals.message.emit("⚠️ Aviso: AssemblyAI concluiu, mas não retornou falas.")
+                             signals.message.emit("⚠️ Aviso: AssemblyAI concluiu, mas não retornou falas.")
                              transcript_success = False
                     else:
-                         self.worker_signals.message.emit("⚠️ Aviso: AssemblyAI completou sem erros, mas sem 'utterances'.")
+                         signals.message.emit("⚠️ Aviso: AssemblyAI completou sem erros, mas sem 'utterances'.")
                          transcript_success = False
                 except Exception as e:
                     import traceback
-                    self.worker_signals.message.emit(f"❌ Erro durante a transcrição com AssemblyAI: {str(e)}")
+                    signals.message.emit(f"❌ Erro durante a transcrição com AssemblyAI: {str(e)}")
                     print(f"Traceback AssemblyAI Error:\n{traceback.format_exc()}")
                     transcript_success = False
 
@@ -4115,11 +4746,11 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                     file_size = os.path.getsize(file_path_or_url)
                     max_size_mb = 25  # Limite da OpenAI é 25MB
                     if file_size > max_size_mb * 1024 * 1024:
-                        self.worker_signals.message.emit(f"❌ Erro: Arquivo muito grande ({file_size / (1024*1024):.1f}MB). Limite da OpenAI: {max_size_mb}MB.")
+                        signals.message.emit(f"❌ Erro: Arquivo muito grande ({file_size / (1024*1024):.1f}MB). Limite da OpenAI: {max_size_mb}MB.")
                         transcript_success = False
                     else:
                         client = OpenAI(api_key=api_key_openai_transcription)
-                        self.worker_signals.message.emit(f"🗣️ Enviando áudio para OpenAI {transcription_model}... (Tamanho: {file_size / (1024*1024):.1f}MB)")
+                        signals.message.emit(f"🗣️ Enviando áudio para OpenAI {transcription_model}... (Tamanho: {file_size / (1024*1024):.1f}MB)")
                         
                         # Implementar retry com backoff exponencial para erros 500
                         max_retries = 3
@@ -4142,10 +4773,10 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                                     retry_count += 1
                                     if retry_count < max_retries:
                                         wait_time = 2 ** retry_count  # Backoff exponencial: 2, 4, 8 segundos
-                                        self.worker_signals.message.emit(f"⚠️ Erro 500 da OpenAI (tentativa {retry_count}/{max_retries}). Aguardando {wait_time}s antes de tentar novamente...")
+                                        signals.message.emit(f"⚠️ Erro 500 da OpenAI (tentativa {retry_count}/{max_retries}). Aguardando {wait_time}s antes de tentar novamente...")
                                         time.sleep(wait_time)
                                     else:
-                                        self.worker_signals.message.emit(f"❌ Erro 500 da OpenAI persistiu após {max_retries} tentativas. Possíveis causas: servidor sobrecarregado, arquivo corrompido ou formato incompatível.")
+                                        signals.message.emit(f"❌ Erro 500 da OpenAI persistiu após {max_retries} tentativas. Possíveis causas: servidor sobrecarregado, arquivo corrompido ou formato incompatível.")
                                         transcript_success = False
                                         break
                                 else:
@@ -4162,39 +4793,39 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                                     line = f"[00:00:00 --> 00:00:00] Interlocutor OpenAI: {transcribed_text}\n"
                                     file.write(line)
                                 
-                                self.worker_signals.message.emit(f"✅ Transcrição com OpenAI {transcription_model} concluída.")
+                                signals.message.emit(f"✅ Transcrição com OpenAI {transcription_model} concluída.")
                                 transcript_success = True
                             else:
-                                self.worker_signals.message.emit(f"⚠️ Aviso: Resposta do OpenAI gpt-4o-transcribe inválida ou sem texto.")
+                                signals.message.emit("⚠️ Aviso: Resposta do OpenAI gpt-4o-transcribe inválida ou sem texto.")
                                 transcript_success = False
                         
                 except openai.RateLimitError as e:
-                     self.worker_signals.message.emit(f"❌ Erro de limite de taxa da API OpenAI: Muitas requisições. Aguarde alguns minutos e tente novamente. ({e})")
+                     signals.message.emit(f"❌ Erro de limite de taxa da API OpenAI: Muitas requisições. Aguarde alguns minutos e tente novamente. ({e})")
                      transcript_success = False
                 except openai.AuthenticationError as e:
-                     self.worker_signals.message.emit(f"❌ Erro de autenticação da API OpenAI: Verifique se sua API Key está correta e ativa. ({e})")
+                     signals.message.emit(f"❌ Erro de autenticação da API OpenAI: Verifique se sua API Key está correta e ativa. ({e})")
                      transcript_success = False
                 except openai.APITimeoutError as e:
-                     self.worker_signals.message.emit(f"❌ Erro de timeout da API OpenAI: O arquivo pode ser muito grande ou a conexão está lenta. ({e})")
+                     signals.message.emit(f"❌ Erro de timeout da API OpenAI: O arquivo pode ser muito grande ou a conexão está lenta. ({e})")
                      transcript_success = False
                 except openai.APIConnectionError as e:
-                     self.worker_signals.message.emit(f"❌ Erro de conexão com a API OpenAI: Verifique sua conexão com a internet. ({e})")
+                     signals.message.emit(f"❌ Erro de conexão com a API OpenAI: Verifique sua conexão com a internet. ({e})")
                      transcript_success = False
                 except openai.BadRequestError as e:
-                     self.worker_signals.message.emit(f"❌ Erro na requisição à API OpenAI: Formato de arquivo pode ser incompatível. Tente converter para MP3, WAV ou M4A. ({e})")
+                     signals.message.emit(f"❌ Erro na requisição à API OpenAI: Formato de arquivo pode ser incompatível. Tente converter para MP3, WAV ou M4A. ({e})")
                      transcript_success = False
                 except openai.APIStatusError as e:
                      if e.status_code == 500:
-                         self.worker_signals.message.emit(f"❌ Erro interno do servidor OpenAI (500): Tente novamente em alguns minutos. Se persistir, o problema pode ser no servidor da OpenAI.")
+                         signals.message.emit("❌ Erro interno do servidor OpenAI (500): Tente novamente em alguns minutos. Se persistir, o problema pode ser no servidor da OpenAI.")
                      else:
-                         self.worker_signals.message.emit(f"❌ Erro da API OpenAI (Status {e.status_code}): {e.message}")
+                         signals.message.emit(f"❌ Erro da API OpenAI (Status {e.status_code}): {e.message}")
                      transcript_success = False
                 except FileNotFoundError:
-                     self.worker_signals.message.emit(f"❌ Erro: Arquivo de áudio não encontrado: {file_path_or_url}")
+                     signals.message.emit(f"❌ Erro: Arquivo de áudio não encontrado: {file_path_or_url}")
                      transcript_success = False
                 except Exception as e:
                      import traceback
-                     self.worker_signals.message.emit(f"❌ Erro inesperado durante a transcrição com OpenAI {transcription_model}: {str(e)}")
+                     signals.message.emit(f"❌ Erro inesperado durante a transcrição com OpenAI {transcription_model}: {str(e)}")
                      print(f"Traceback gpt-4o-transcribe Error:\n{traceback.format_exc()}")
                      transcript_success = False
 
@@ -4203,7 +4834,7 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                  transcript_success = self.transcribe_with_gemini(
                      file_path_or_url,
                      full_destination_path,
-                     self.worker_signals,
+                     signals,
                      api_key_gemini_transcription,
                      transcription_model
                  )
@@ -4213,7 +4844,7 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                  transcript_success = self.transcribe_with_openrouter(
                      file_path_or_url,
                      full_destination_path,
-                     self.worker_signals,
+                     signals,
                      api_key_openrouter,
                      transcription_model,
                  )
@@ -4222,7 +4853,7 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                  transcript_success = self.transcribe_with_soniox(
                      file_path_or_url,
                      full_destination_path,
-                     self.worker_signals,
+                     signals,
                      api_key_soniox,
                      transcription_model,
                  )
@@ -4230,26 +4861,26 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
 
             end_transcription_time = time.time()
             if selected_service not in ("JustPostProcess", "JustGenerateDocx") and start_transcription_time is not None:
-                self.worker_signals.message.emit(f"⏱️ Tempo de transcrição ({selected_service}): {end_transcription_time - start_transcription_time:.2f} segundos.")
+                signals.message.emit(f"⏱️ Tempo de transcrição ({selected_service}): {end_transcription_time - start_transcription_time:.2f} segundos.")
 
 
 
             # --- 4. Pós-processamento (Claude, OpenAI ou Gemini) ---
+            post_processing_failed = False
             if transcript_success:
                 # Adiciona informação sobre a transcrição Gemini melhorada
                 if selected_service == "Gemini" and post_processor:
-                    self.worker_signals.message.emit("ℹ️ Info: Transcrição Gemini configurada para incluir timestamps e diarização de interlocutores.")
+                    signals.message.emit("ℹ️ Info: Transcrição Gemini configurada para incluir timestamps e diarização de interlocutores.")
 
                 # post_processor é capturado no thread da GUI em start_transcription;
                 # JustGenerateDocx nunca pós-processa.
                 if selected_service == "JustGenerateDocx":
                     post_processor = None
 
-                post_processing_failed = False
                 post_processing_succeeded = False
 
                 if post_processor:
-                      self.worker_signals.message.emit(f"⚙️ Iniciando pós-processamento com {post_processor}...")
+                      signals.message.emit(f"⚙️ Iniciando pós-processamento com {post_processor}...")
                       start_post_time = time.time()
                       result = None
                       post_output_path = None
@@ -4259,7 +4890,7 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                       else:
                            input_base = os.path.splitext(os.path.basename(full_destination_path))[0]
                            post_output_path = os.path.join(output_dir, input_base + post_suffix + ".txt")
-                      self.worker_signals.message.emit(
+                      signals.message.emit(
                           f"💾 TXT formatado será salvo como: {os.path.basename(post_output_path)}"
                       )
                       if post_processor == "Claude":
@@ -4272,7 +4903,7 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                                ata_info,
                                api_key_gemini_post,
                                post_output_path,
-                               self.worker_signals.message.emit,
+                               signals.message.emit,
                                post_model,
                            )
                       elif post_processor == "OpenRouter":
@@ -4285,39 +4916,38 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                            )
 
                       end_post_time = time.time()
-                      self.worker_signals.message.emit(f"⏱️ Tempo de pós-processamento ({post_processor}): {end_post_time - start_post_time:.2f} segundos.")
+                      signals.message.emit(f"⏱️ Tempo de pós-processamento ({post_processor}): {end_post_time - start_post_time:.2f} segundos.")
 
                       if isinstance(result, str) and result.startswith("Erro"):
                            post_processing_failed = True
-                           self.worker_signals.message.emit(
+                           signals.message.emit(
                                f"❌ Pós-processamento com {post_processor} FALHOU:\n{result}\n"
                                f"O TXT formatado não foi criado. A transcrição bruta permanece em '{transcript_file_name}'."
                            )
                       elif isinstance(result, str) and os.path.exists(result):
                            post_processing_succeeded = True
-                           self.worker_signals.message.emit(f"✅ Pós-processamento com {post_processor} concluído: {os.path.basename(result)}")
+                           signals.message.emit(f"✅ Pós-processamento com {post_processor} concluído: {os.path.basename(result)}")
                            final_output_path = result
                       else:
                            post_processing_failed = True
-                           self.worker_signals.message.emit(
+                           signals.message.emit(
                                f"❌ Resultado inesperado do pós-processamento com {post_processor}. "
                                "O TXT formatado não foi criado. Verifique os logs."
                            )
 
-                else: # self.use_none_radio.isChecked()
-                      self.worker_signals.message.emit("ℹ️ Nenhum pós-processamento selecionado.")
+                else: # Nenhum pós-processamento selecionado
+                      signals.message.emit("ℹ️ Nenhum pós-processamento selecionado.")
                       # final_output_path já é o full_destination_path
 
-                docx_output_path = None
                 if generate_docx:
                     if post_processor and post_processing_failed:
-                        self.worker_signals.message.emit(
+                        signals.message.emit(
                             "⚠️ Geração de DOCX ignorada: o pós-processamento falhou e o documento "
                             "deveria usar a transcrição com interlocutores identificados. "
                             "Corrija credenciais/limites da API e execute novamente."
                         )
                     elif generate_word_document is None:
-                        self.worker_signals.message.emit("⚠️ Geração de DOCX solicitada, mas módulo indisponível.")
+                        signals.message.emit("⚠️ Geração de DOCX solicitada, mas módulo indisponível.")
                     else:
                         usar_txt_formatado = (
                             post_processor is None
@@ -4335,75 +4965,100 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
                             else full_destination_path
                         )
                         if post_processor and not usar_txt_formatado:
-                            self.worker_signals.message.emit(
+                            signals.message.emit(
                                 "⚠️ Geração de DOCX ignorada: não há TXT formatado disponível."
                             )
                         elif not txt_source_for_docx or not os.path.exists(txt_source_for_docx):
-                            self.worker_signals.message.emit("⚠️ TXT final não encontrado para gerar DOCX.")
+                            signals.message.emit("⚠️ TXT final não encontrado para gerar DOCX.")
                         else:
                             ata_pdf_path = ata_path if ata_path and ata_path.lower().endswith('.pdf') else None
                             if not ata_pdf_path:
-                                self.worker_signals.message.emit("⚠️ Ata não informada (ou não PDF). DOCX será gerado sem metadados da ata.")
-                            self.worker_signals.message.emit("📝 Iniciando geração do DOCX...")
+                                signals.message.emit("⚠️ Ata não informada (ou não PDF). DOCX será gerado sem metadados da ata.")
+                            signals.message.emit("📝 Iniciando geração do DOCX...")
                             try:
                                 docx_output_path = generate_word_document(
                                     txt_source_for_docx,
                                     ata_pdf_path=ata_pdf_path,
                                     output_dir=os.path.dirname(txt_source_for_docx),
-                                    logger=lambda msg: self.worker_signals.message.emit(f"📄 DOCX: {msg}"),
+                                    logger=lambda msg: signals.message.emit(f"📄 DOCX: {msg}"),
                                 )
-                                self.worker_signals.message.emit(f"✅ DOCX gerado com sucesso: {docx_output_path}")
+                                signals.message.emit(f"✅ DOCX gerado com sucesso: {docx_output_path}")
                             except Exception as e:
-                                self.worker_signals.message.emit(f"⚠️ Falha ao gerar DOCX: {e}")
+                                signals.message.emit(f"⚠️ Falha ao gerar DOCX: {e}")
 
                  # Mensagem final
                 total_time = time.time() - start_time_workflow
                 if post_processing_failed:
-                    self.worker_signals.message.emit(
+                    signals.message.emit(
                         f"\n⚠️ Processo finalizado com falha no pós-processamento ({total_time:.2f} s). "
                         "O TXT formatado NÃO foi gerado."
                     )
-                    self.worker_signals.message.emit(f"📄 Arquivo disponível (transcrição bruta): {full_destination_path}")
+                    signals.message.emit(f"📄 Arquivo disponível (transcrição bruta): {full_destination_path}")
                 else:
-                    self.worker_signals.message.emit(f"\n🎉 Processo concluído com sucesso em {total_time:.2f} segundos!")
-                    self.worker_signals.message.emit(f"📄 Arquivo final: {final_output_path}")
+                    signals.message.emit(f"\n🎉 Processo concluído com sucesso em {total_time:.2f} segundos!")
+                    signals.message.emit(f"📄 Arquivo final: {final_output_path}")
 
                 # Mensagem final com detalhes dos arquivos
-                if transcript_success:
-                    self.worker_signals.message.emit("\n📁 Arquivos gerados:")
-                    item_index = 1
-                    
-                    if os.path.exists(full_destination_path):
-                        self.worker_signals.message.emit(f"{item_index}. Transcrição inicial: {os.path.basename(full_destination_path)}")
-                        self.worker_signals.message.emit(f"   Local: {os.path.dirname(full_destination_path)}")
-                        item_index += 1
-                    
-                    if final_output_path != full_destination_path and os.path.exists(final_output_path):
-                        self.worker_signals.message.emit(f"{item_index}. Arquivo formatado: {os.path.basename(final_output_path)}")
-                        self.worker_signals.message.emit(f"   Local: {os.path.dirname(final_output_path)}")
-                        item_index += 1
+                signals.message.emit("\n📁 Arquivos gerados:")
+                item_index = 1
+                
+                if full_destination_path and os.path.exists(full_destination_path):
+                    signals.message.emit(f"{item_index}. Transcrição inicial: {os.path.basename(full_destination_path)}")
+                    signals.message.emit(f"   Local: {os.path.dirname(full_destination_path)}")
+                    item_index += 1
+                
+                if final_output_path and final_output_path != full_destination_path and os.path.exists(final_output_path):
+                    signals.message.emit(f"{item_index}. Arquivo formatado: {os.path.basename(final_output_path)}")
+                    signals.message.emit(f"   Local: {os.path.dirname(final_output_path)}")
+                    item_index += 1
 
-                    if generate_docx and 'docx_output_path' in locals() and docx_output_path and os.path.exists(docx_output_path):
-                        self.worker_signals.message.emit(f"{item_index}. Documento DOCX: {os.path.basename(docx_output_path)}")
-                        self.worker_signals.message.emit(f"   Local: {os.path.dirname(docx_output_path)}")
-                        item_index += 1
-                    
-                    # Adiciona informações sobre o log
-                    log_dir = get_log_dir()
-                    latest_log = os.path.basename(self.current_log_file) if self.current_log_file else "(não disponível)"
-                    self.worker_signals.message.emit(f"{item_index}. Arquivo de log: {latest_log}")
-                    self.worker_signals.message.emit(f"   Local: {log_dir}")
+                if generate_docx and docx_output_path and os.path.exists(docx_output_path):
+                    signals.message.emit(f"{item_index}. Documento DOCX: {os.path.basename(docx_output_path)}")
+                    signals.message.emit(f"   Local: {os.path.dirname(docx_output_path)}")
+                    item_index += 1
+                
+                # Adiciona informações sobre o log
+                log_dir = get_log_dir()
+                latest_log = os.path.basename(self.current_log_file) if self.current_log_file else "(não disponível)"
+                signals.message.emit(f"{item_index}. Arquivo de log: {latest_log}")
+                signals.message.emit(f"   Local: {log_dir}")
+
+                return {
+                    "success": True,
+                    "transcript_path": full_destination_path,
+                    "final_output_path": final_output_path,
+                    "docx_path": docx_output_path,
+                    "post_processing_failed": post_processing_failed,
+                    "error": None,
+                }
 
             else: # transcript_success == False
-                 self.worker_signals.message.emit("❌ Processo interrompido devido a erro na transcrição.")
+                 signals.message.emit("❌ Processo interrompido devido a erro na transcrição.")
+                 return {
+                     "success": False,
+                     "transcript_path": full_destination_path,
+                     "final_output_path": final_output_path,
+                     "docx_path": docx_output_path,
+                     "post_processing_failed": False,
+                     "error": "Falha na transcrição",
+                 }
 
         except Exception as e:
             import traceback
             error_msg = f"❌ Erro inesperado no fluxo de trabalho: {str(e)}"
-            self.worker_signals.message.emit(error_msg)
+            signals.message.emit(error_msg)
             print(f"Traceback Workflow Error:\n{traceback.format_exc()}")
+            return {
+                "success": False,
+                "transcript_path": full_destination_path,
+                "final_output_path": final_output_path,
+                "docx_path": docx_output_path,
+                "post_processing_failed": False,
+                "error": str(e),
+            }
         finally:
-            self.worker_signals.finished.emit()
+            if emit_finished:
+                self.worker_signals.finished.emit()
 
 
     # --- Slots (update_message_box, on_transcription_finished, on_transcription_error, check_transcription_status) ---
@@ -4452,6 +5107,11 @@ Por favor, forneça uma transcrição completa e detalhada. Responda APENAS com 
     def on_transcription_finished(self):
         """Chamado quando a thread de trabalho termina."""
         self.running = False
+        self.batch_cancel_event = None
+        if hasattr(self, 'cancel_batch_btn'):
+            self.cancel_batch_btn.setVisible(False)
+            self.cancel_batch_btn.setEnabled(True)
+            self.cancel_batch_btn.setText("⏹️ Parar Lote")
         self.transcribe_btn.setEnabled(True)
         self.update_ui_visibility() # Restaura texto/tooltip do botão
         print("Thread de trabalho finalizada.")

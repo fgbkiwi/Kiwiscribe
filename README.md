@@ -25,6 +25,8 @@ Também inclui automações para:
 - Pós-processamento com Claude, OpenAI, Gemini ou OpenRouter.
 - Geração opcional de documento Word (.docx) com transcrição organizada por títulos na própria UI.
 - Modo dedicado “Apenas Gerar DOCX (Txt Local)” para criar o documento sem transcrever áudio.
+- Modo automático em lote (**Zoom + PJe TRT10 por data**): baixa gravações "Audio only" do Zoom com prefixo do nº do processo, baixa a respectiva ata no PJe (9ª Vara, ignorando CEJUSC) e transcreve em pipeline paralelo.
+- Armazenamento seguro de credenciais (Zoom/PJe/2FA) no cofre nativo do sistema operacional (`keyring`).
 - Persistência local de chaves em arquivo JSON de configuração do usuário.
 - Extração de metadados de PDF (ata) para enriquecer o fluxo de trabalho.
 - Build distribuível como ‘.exe’ único (PyInstaller), instalador Windows (pynsist + NSIS) ou pacote ‘.deb’ (Pop!_OS / Ubuntu).
@@ -114,6 +116,20 @@ Na interface, a seção 5 permite:
 - gerar apenas DOCX a partir de um TXT local, sem transcrição.
 
 O DOCX é salvo na mesma pasta do TXT utilizado como entrada/final.
+
+### Download automático em lote (Zoom + PJe TRT10 por data)
+
+Na seção 2 (`2. Arquivos de Entrada`), o usuário pode alternar entre **Arquivos locais** e **Baixar automaticamente (Zoom + PJe por data)**:
+
+1. Clique em **Credenciais (Zoom / PJe)...** para configurar:
+   - E-mail e senha da conta do Zoom da vara (`https://zoom.us/recording/`);
+   - CPF e senha do PJe TRT10, unidade alvo (padrão: `9ª Vara do Trabalho de Brasília - DF`, ignorando `CEJUSC`) e, opcionalmente, o segredo TOTP (2FA).
+2. **Armazenamento seguro**: senhas e segredo TOTP são armazenados exclusivamente no cofre nativo do sistema operacional (`keyring`: Windows Credential Manager ou GNOME Keyring / Secret Service no Linux), nunca em JSON em texto plano. Preferências não sensíveis ficam em `automation_config.json`.
+3. **Como exportar a chave 2FA da extensão Authenticator do Chrome** (opcional — se não configurada, o aplicativo pede o código de 6 dígitos manualmente uma vez por sessão):
+   - Abra a extensão **Authenticator** no Chrome;
+   - Clique no ícone de edição (lápis) -> selecione a conta do PJe ou use **Backup / Exportar** (QR Code / JSON);
+   - Copie a chave secreta Base32 (ou a URI `otpauth://...`), cole no campo **Segredo 2FA (TOTP)** e use **Testar código 2FA** para confirmar que o número gerado bate com a extensão.
+4. Ao iniciar o lote para uma data, o Kiwiscribe usa o Chrome/Edge instalado no sistema com perfil persistente próprio (mantendo a sessão entre execuções), baixa os arquivos `"Audio only"` com prefixo do nº do processo, obtém as atas no PJe e dispara a transcrição em pipeline paralelo.
 
 OpenRouter na prática:
 

@@ -29,5 +29,10 @@ distro>=1.9.0
 python-docx>=1.2.0
 packaging>=24.1
 
+# Browser automation & secure credentials
+playwright>=1.50.0
+keyring>=25.5.0
+pyotp>=2.9.0
+
 # Build tool
 pyinstaller>=6.0.0
