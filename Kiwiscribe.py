@@ -59,7 +59,7 @@ except Exception:
     AUTO_FETCH_AVAILABLE = False
 
 APP_NAME = "Kiwiscribe"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 
 TRANSCRIPTION_MODELS = {
     "AssemblyAI": [
